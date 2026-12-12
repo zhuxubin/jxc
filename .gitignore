@@ -1,0 +1,12 @@
+.env
+__pycache__/
+.venv/
+node_modules/
+dist/
+.DS_Store
+
+# 本地工具与文档目录，不纳入版本管理
+.claude/
+.superpowers/
+docs/
+doc/
