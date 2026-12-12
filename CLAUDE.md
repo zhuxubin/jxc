@@ -35,11 +35,12 @@
 
 ## 智能助手（chatbot agent）
 
-- 编排在 `backend/app/agent/`：`graph.py`（LangGraph：agent → action_gate → execute_action，写操作 `interrupt()` 等人工确认）、`tools/`（65 个工具：RBAC 4、基础资料 25、采购 13、销售 13、库存/盘点 8、报表 2）、`checkpointer.py`（自实现 MySQL checkpointer，`chat_checkpoint*` 表）、`persistence.py`。
+- 编排在 `backend/app/agent/`：`graph.py`（LangGraph：agent → action_gate → execute_action，写操作 `interrupt()` 等人工确认）、`tools/`（65 个工具：RBAC 4、基础资料 25、采购 13、销售 13、库存/盘点 8、报表 2）、`checkpointer.py`（自实现 MySQL checkpointer，`chat_checkpoint*` 表）、`persistence.py`。同一 AIMessage 里模型并发发起的多个**只读**工具按顺序执行、各回一条 ToolMessage；批次里只要含写工具就整批退回，让模型逐个提出、逐个人工确认。
 - 工具用 `@tool_def(name, kind="read"|"write", required_perm=…)` 注册；需要当前操作人的工具加 `needs_actor=True`（`created_by`/`audited_by` 只能由服务端注入，args schema 里禁止出现）；二选一权限用 `any_of_perms`；写工具配 `summarizer` 生成中文确认摘要。新工具模块必须在 `app/agent/tools/__init__.py` 导入才会注册。
 - 写操作只有 `approve` 才执行，创建与审核是两次独立确认；库存变化只能经现有采购/销售/退货/盘点审核 service，不要在工具里直接改 `Stock`/`StockLog`，也不要重算金额或盘点差异。
 - HTTP 在 `app/api/chat.py`：前缀 `/api/chat`，会话按登录用户隔离。SSE 接口 `POST /sessions/{sid}/messages/stream`、`/resume/stream` 推送 `progress`/`token`/`done`/`error`，非流式接口保留；进度事件不落库。
 - 模型配置：`ARK_API_KEY` / `ARK_BASE_URL` / `ARK_MODEL`。未配置 key 时服务可启动，chat 接口返回 503，其它接口不受影响。图和 LLM 都是懒构建，不要在模块导入时构造 `ChatOpenAI`（空 key 会在构造时报错）。
+- 追踪：`app/agent/tracing.py` 为每轮对话挂 Langfuse `CallbackHandler`（配置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`，未配置时不生效），trace 的 session 是会话 id、user 是登录用户 id。只在 `graph.py` 的 invoke/astream 入口用 `agent_config()` 生成配置，不要在节点里重复构造。
 - 前端：`pages/chat`（整页）与 `components/ChatWidget`（右下角悬浮框，仅 `chat:chat:list` 显示，`/chat` 页隐藏）共用 `components/ChatConversation`；助手消息用 `components/Markdown`（react-markdown + remark-gfm）渲染，用户消息保持纯文本。
 - 测试：`backend/tests/test_agent_*.py`、`test_chat_api.py`；前端 `ChatWidget.test.tsx`、`Markdown.test.tsx`、`pages/chat/index.test.tsx`。
 

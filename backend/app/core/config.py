@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     ARK_API_KEY: str = ""
     ARK_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
     ARK_MODEL: str = ""
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_BASE_URL: str = "http://localhost:3000"
+    LANGFUSE_TRACING_ENABLED: bool = True
 
     @property
     def database_url(self) -> str:

@@ -518,8 +518,8 @@ async def test_reject_answers_tool_call_with_tool_message():
     _assert_valid_tool_sequence(messages)
 
 
-async def test_parallel_tool_calls_all_answered_without_execution():
-    """C-2: several tool_calls in one AIMessage → answer every id, run none."""
+async def test_parallel_read_tool_calls_execute_sequentially():
+    """C-2: several read tool_calls in one AIMessage run in order, each answered."""
     tools = FakeTools()
     tools.register("list_roles", kind="read", required_perm=None)
     tools.register("list_menus", kind="read", required_perm=None)
@@ -527,12 +527,12 @@ async def test_parallel_tool_calls_all_answered_without_execution():
         content="",
         tool_calls=[
             {"name": "list_roles", "args": {}, "id": "p1", "type": "tool_call"},
-            {"name": "list_menus", "args": {}, "id": "p2", "type": "tool_call"},
+            {"name": "list_menus", "args": {"page": 2}, "id": "p2", "type": "tool_call"},
         ],
     )
-    llm = FakeLLM([parallel, AIMessage(content="请一次说一个操作")])
+    llm = FakeLLM([parallel, AIMessage(content="角色和菜单都查到了")])
     g = _make_graph(llm, tools)
-    cfg = {"configurable": {"thread_id": "t-parallel", "user_id": 1}}
+    cfg = {"configurable": {"thread_id": "t-parallel-read", "user_id": 1}}
 
     res = await g.ainvoke(
         {"messages": [HumanMessage(content="查角色和菜单")], "pending_action": None, "iterations": 0},
@@ -541,12 +541,78 @@ async def test_parallel_tool_calls_all_answered_without_execution():
 
     assert "__interrupt__" not in res
     assert res["pending_action"] is None
-    assert tools.calls == []  # nothing executed
+    assert tools.calls == [("list_roles", {}), ("list_menus", {"page": 2})]
     tool_msgs = [m for m in res["messages"] if isinstance(m, ToolMessage)]
     assert [m.tool_call_id for m in tool_msgs] == ["p1", "p2"]
+    assert tool_msgs[0].content == "已执行 list_roles"
+    assert tool_msgs[1].content == "已执行 list_menus"
+    assert res["messages"][-1].content == "角色和菜单都查到了"
+    _assert_valid_tool_sequence(res["messages"])
+
+
+async def test_parallel_batch_with_write_is_refused():
+    """C-2: 批量里含写工具 → 整批拒绝执行，写操作仍需逐个提出并确认。"""
+    tools = FakeTools()
+    tools.register("list_roles", kind="read", required_perm=None)
+    tools.register("create_role", kind="write", required_perm=None)
+    batch = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "list_roles", "args": {}, "id": "w1", "type": "tool_call"},
+            {
+                "name": "create_role",
+                "args": {"name": "x", "code": "x"},
+                "id": "w2",
+                "type": "tool_call",
+            },
+        ],
+    )
+    llm = FakeLLM([batch, AIMessage(content="请一次说一个操作")])
+    g = _make_graph(llm, tools)
+    cfg = {"configurable": {"thread_id": "t-parallel-write", "user_id": 1}}
+
+    res = await g.ainvoke(
+        {"messages": [HumanMessage(content="查角色并建一个角色")], "pending_action": None, "iterations": 0},
+        cfg,
+    )
+
+    assert "__interrupt__" not in res
+    assert res["pending_action"] is None
+    assert tools.calls == []  # nothing executed, not even the read
+    tool_msgs = [m for m in res["messages"] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in tool_msgs] == ["w1", "w2"]
     assert all("一次只能处理一个操作" in m.content for m in tool_msgs)
     assert res["messages"][-1].content == "请一次说一个操作"
     _assert_valid_tool_sequence(res["messages"])
+
+
+async def test_parallel_read_batch_denied_when_any_perm_missing():
+    """C-2: 任一只读工具缺权限 → 整批不执行，返回权限提示并结束。"""
+    tools = FakeTools()
+    tools.register("list_roles", kind="read", required_perm="system:role:list")
+    tools.register("list_menus", kind="read", required_perm="system:menu:list")
+    parallel = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "list_roles", "args": {}, "id": "d1", "type": "tool_call"},
+            {"name": "list_menus", "args": {}, "id": "d2", "type": "tool_call"},
+        ],
+    )
+    llm = FakeLLM([parallel])
+
+    async def authorize(user_id: int, perm: str | None) -> bool:
+        return perm != "system:menu:list"
+
+    g = _make_graph(llm, tools, authorize=authorize)
+    cfg = {"configurable": {"thread_id": "t-parallel-denied", "user_id": 1}}
+
+    res = await g.ainvoke(
+        {"messages": [HumanMessage(content="查角色和菜单")], "pending_action": None, "iterations": 0},
+        cfg,
+    )
+
+    assert tools.calls == []
+    assert res["messages"][-1].content == "你没有『system:menu:list』权限，无法执行该操作"
 
 
 async def test_invalid_tool_args_become_tool_message_not_500(monkeypatch):

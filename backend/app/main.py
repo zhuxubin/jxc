@@ -1,8 +1,11 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
+from app.agent.tracing import shutdown_tracing
 from app.api import auth, catalog, chat, menus, product, purchase, report, roles, sales, stock, users
 from app.core.config import get_settings, validate_jwt_secret
 from app.core.errors import BizError
@@ -19,7 +22,14 @@ def _is_fk_violation(exc: IntegrityError) -> bool:
 
 def create_app() -> FastAPI:
     validate_jwt_secret(get_settings().JWT_SECRET)
-    app = FastAPI(title="jxc")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        # 把队列里剩余的追踪数据发完，再停止 Langfuse 后台线程
+        shutdown_tracing()
+
+    app = FastAPI(title="jxc", lifespan=lifespan)
 
     @app.exception_handler(BizError)
     async def biz_error_handler(request: Request, exc: BizError) -> JSONResponse:

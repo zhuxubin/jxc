@@ -2,6 +2,7 @@ import os
 
 os.environ["MYSQL_DATABASE"] = "jxc_test"  # must be set before importing app
 os.environ["JWT_SECRET"] = "test-secret-key-that-is-at-least-32-bytes-long"
+os.environ["LANGFUSE_TRACING_ENABLED"] = "false"  # never send traces from tests
 
 from collections.abc import AsyncIterator
 

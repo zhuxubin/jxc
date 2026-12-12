@@ -51,13 +51,15 @@
    PY
    ```
 
-2. 启动 MySQL（首次启动会初始化 `jxc` 与 `jxc_test` 两个库）：
+2. 启动 MySQL 与 Langfuse（首次启动会初始化 `jxc` 与 `jxc_test` 两个库，并为 Langfuse 自动创建组织、项目和登录账号；Langfuse 依赖的镜像较多，首次拉起需要等待一段时间）：
 
    ```bash
    docker compose up -d
    ```
 
    等待容器状态变为 healthy（`docker compose ps` 查看）。
+
+   Langfuse 控制台在 http://localhost:3000 ，默认账号 `admin@jxc.local` / `jxc-admin-123`（可用 `.env` 的 `LANGFUSE_INIT_USER_*` 修改）。智能助手每轮对话都会上报一条 trace，按会话（session）和登录用户（user）归属。把 `.env` 里的 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 清空，或设 `LANGFUSE_TRACING_ENABLED=false`，即可关闭追踪，其他功能不受影响。
 
 3. 后端：安装依赖、迁移、写入种子数据、启动（监听 8000 端口）：
 
@@ -92,7 +94,7 @@
    python3 -c "import secrets;print(secrets.token_urlsafe(48))"   # 生成 JWT_SECRET
    ```
 
-   至少修改：`JWT_SECRET`（占位值或短于 32 字节后端会拒绝启动）、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`ARK_API_KEY`、`ARK_MODEL`（不填则 AI 助手不可用）。`MYSQL_HOST` 保持 `127.0.0.1` 即可，`backend` 容器内会被覆盖为 `mysql`。
+   至少修改：`JWT_SECRET`（占位值或短于 32 字节后端会拒绝启动）、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`ARK_API_KEY`、`ARK_MODEL`（不填则 AI 助手不可用）。`MYSQL_HOST` 保持 `127.0.0.1` 即可，`backend` 容器内会被覆盖为 `mysql`。生产编排不包含 Langfuse，若不接追踪请把 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 留空。
 
 2. 构建并启动（首次会初始化空库 `jxc`）：
 

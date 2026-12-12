@@ -54,6 +54,7 @@ from app.agent.checkpointer import get_checkpointer
 from app.agent.llm import get_llm
 from app.agent.state import AgentState, ChatTurnResult, PendingAction
 from app.agent.tools import get_langchain_tools, get_meta, run_tool
+from app.agent.tracing import agent_config
 from app.core.db import SessionLocal
 from app.core.errors import BizError
 from app.models import Menu, Role, User
@@ -65,8 +66,9 @@ MAX_TOOL_ITERATIONS = 8
 
 # One AIMessage carrying several tool_calls cannot be half-answered: OpenAI's
 # API rejects any assistant message whose tool_calls are not all followed by
-# matching tool messages. We refuse (without executing anything) and answer
-# every id so the model can re-ask one operation at a time.
+# matching tool messages. Read-only batches are executed in order; a batch that
+# contains any write tool is refused (nothing executed) and every id answered,
+# so the model re-asks the writes one at a time and each gets its own confirm.
 PARALLEL_TOOL_CALLS_MSG = "一次只能处理一个操作，请分别提出请求"
 
 # Type aliases for injectable dependencies.
@@ -329,13 +331,19 @@ def build_graph(
         else:
             response = await llm.ainvoke(state["messages"])
         if _STREAMING.get() and isinstance(response, AIMessage) and response.tool_calls:
-            call = response.tool_calls[0]
-            meta = get_meta_fn(call["name"])
-            label = _tool_label(meta, call["name"])
-            if getattr(meta, "kind", None) == "read":
-                _progress(f"正在查询：{label}")
+            calls = response.tool_calls
+            metas = [get_meta_fn(call["name"]) for call in calls]
+            if len(calls) > 1 and all(
+                getattr(meta, "kind", None) == "read" for meta in metas
+            ):
+                _progress(f"正在查询 {len(calls)} 项数据…")
             else:
-                _progress(f"准备执行：{label}")
+                call, meta = calls[0], metas[0]
+                label = _tool_label(meta, call["name"])
+                if getattr(meta, "kind", None) == "read":
+                    _progress(f"正在查询：{label}")
+                else:
+                    _progress(f"准备执行：{label}")
         iterations += 1
         updates: dict = {"messages": [response], "iterations": iterations}
         if iterations >= MAX_TOOL_ITERATIONS:
@@ -354,52 +362,66 @@ def build_graph(
         last = state["messages"][-1]
         if not (isinstance(last, AIMessage) and last.tool_calls):
             return {}
-        if len(last.tool_calls) > 1:
-            # Refuse without executing: answer EVERY id with a ToolMessage so
-            # the next LLM call is a valid sequence, then loop back to the
-            # agent to ask the user for one operation at a time.
+
+        tool_calls = last.tool_calls
+        metas = [get_meta_fn(call["name"]) for call in tool_calls]
+        all_read = all(getattr(meta, "kind", None) == "read" for meta in metas)
+
+        if len(tool_calls) > 1 and not all_read:
+            # A batch mixing reads and writes cannot be half-executed: refuse
+            # the whole batch (nothing runs) and answer every id with a
+            # ToolMessage so the model re-asks one operation at a time. Each
+            # write then gets its own confirm card.
             return {
                 "messages": [
                     ToolMessage(
                         content=PARALLEL_TOOL_CALLS_MSG,
                         tool_call_id=call.get("id") or "",
                     )
-                    for call in last.tool_calls
+                    for call in tool_calls
                 ]
             }
-        tool_call = last.tool_calls[0]
-        name = tool_call["name"]
-        args = tool_call.get("args") or {}
-        meta = get_meta_fn(name)
 
         user_id = get_config()["configurable"]["user_id"]
-        if getattr(meta, "kind", None) == "read":
-            # Read tools are RBAC-checked too (Spec §7.3): a read without the
-            # required perm is denied exactly like a write. required_perm=None
-            # means no perm is required (authorize returns True for None);
-            # any_of_perms passes if any candidate is held.
-            if not await _is_authorized(meta, user_id, authorize):
-                return {
-                    "messages": [
-                        AIMessage(
-                            content=f"你没有『{_perm_label(meta)}』权限，无法执行该操作"
-                        )
-                    ],
-                    "pending_action": None,
-                }
-            async with session_factory() as db:  # type: ignore[union-attr]
-                try:
-                    result = await run_tool_fn(name, args, db, actor_id=user_id)
-                except BizError as exc:
-                    # Same rule as writes (Spec §7.2): a tool error goes back to
-                    # the model as a ToolMessage so it can correct the args.
-                    result = f"错误：{exc.detail}"
-            _progress("已获取数据，正在整理…")
-            return {
-                "messages": [
+
+        if all_read:
+            # Read-only tools may run as one batch, in call order: the model
+            # often emits several queries at once and none of them needs human
+            # confirmation. Read tools are RBAC-checked too (Spec §7.3): a read
+            # without the required perm is denied exactly like a write.
+            # required_perm=None means no perm is required (authorize returns
+            # True for None); any_of_perms passes if any candidate is held.
+            for meta in metas:
+                if not await _is_authorized(meta, user_id, authorize):
+                    return {
+                        "messages": [
+                            AIMessage(
+                                content=f"你没有『{_perm_label(meta)}』权限，无法执行该操作"
+                            )
+                        ],
+                        "pending_action": None,
+                    }
+            messages: list[ToolMessage] = []
+            for tool_call in tool_calls:
+                name = tool_call["name"]
+                args = tool_call.get("args") or {}
+                async with session_factory() as db:  # type: ignore[union-attr]
+                    try:
+                        result = await run_tool_fn(name, args, db, actor_id=user_id)
+                    except BizError as exc:
+                        # Same rule as writes (Spec §7.2): a tool error goes back
+                        # to the model as a ToolMessage so it can correct the args.
+                        result = f"错误：{exc.detail}"
+                messages.append(
                     ToolMessage(content=str(result), tool_call_id=tool_call["id"])
-                ]
-            }
+                )
+            _progress("已获取数据，正在整理…")
+            return {"messages": messages}
+
+        tool_call = tool_calls[0]
+        name = tool_call["name"]
+        args = tool_call.get("args") or {}
+        meta = metas[0]
 
         # write tool → RBAC
         if not await _is_authorized(meta, user_id, authorize):
@@ -530,7 +552,7 @@ async def invoke_new_message(
         "pending_action": None,
         "iterations": 0,
     }
-    config: RunnableConfig = {"configurable": {"thread_id": sid, "user_id": uid}}
+    config = agent_config(sid, uid)
     res = await _get_default_graph().ainvoke(state, config)
     return _to_turn_result(res)
 
@@ -539,7 +561,7 @@ async def invoke_resume(
     sid: str, uid: int, decision: str, edits: dict | None = None
 ) -> ChatTurnResult:
     """Resume a paused graph on thread ``sid`` with a human decision."""
-    config: RunnableConfig = {"configurable": {"thread_id": sid, "user_id": uid}}
+    config = agent_config(sid, uid)
     res = await _get_default_graph().ainvoke(
         Command(resume={"decision": decision, "edits": edits}), config
     )
@@ -588,7 +610,7 @@ async def astream_new_message(
         "pending_action": None,
         "iterations": 0,
     }
-    config: RunnableConfig = {"configurable": {"thread_id": sid, "user_id": uid}}
+    config = agent_config(sid, uid)
     async for event in _astream_turn(graph or _get_default_graph(), state, config):
         yield event
 
@@ -601,7 +623,7 @@ async def astream_resume(
     graph: Pregel | None = None,
 ) -> AsyncIterator[dict]:
     """Streaming twin of :func:`invoke_resume` (checkpoint/interrupt retained)."""
-    config: RunnableConfig = {"configurable": {"thread_id": sid, "user_id": uid}}
+    config = agent_config(sid, uid)
     command = Command(resume={"decision": decision, "edits": edits})
     async for event in _astream_turn(graph or _get_default_graph(), command, config):
         yield event
