@@ -104,11 +104,32 @@
 3. 执行迁移并写入种子（菜单、admin 账号、默认仓库）：
 
    ```bash
-   docker compose -f docker-compose.prod.yml run --rm backend .venv/bin/alembic upgrade head
-   docker compose -f docker-compose.prod.yml run --rm backend .venv/bin/python -m app.scripts.seed
+   docker compose -f docker-compose.prod.yml run --rm backend alembic upgrade head
+   docker compose -f docker-compose.prod.yml run --rm backend python -m app.scripts.seed
    ```
 
 4. 访问 `http://<服务器IP>`，用 `admin` / `.env` 中 `ADMIN_INITIAL_PASSWORD` 登录，并立即修改密码。
+
+### 国内服务器构建加速
+
+初次构建卡在 `FROM python:3.12-slim`（拉取几十 MB 却长时间 0 字节）说明到 Docker Hub 不通，需要先配镜像加速器，配置文件 `/etc/docker/daemon.json`：
+
+```json
+{
+  "registry-mirrors": ["https://<你的ID>.mirror.aliyuncs.com"]
+}
+```
+
+加速地址在阿里云控制台「容器镜像服务 ACR → 镜像工具 → 镜像加速器」领取（仅同地域 ECS 可用），改完执行 `systemctl daemon-reload && systemctl restart docker`。
+
+pip / npm 依赖同理，在 `.env` 中追加（compose 会作为构建参数传给 Dockerfile；留空则用官方源）：
+
+```bash
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+NPM_REGISTRY=https://registry.npmmirror.com
+```
+
+> 后端镜像不直接用 `uv sync` 装依赖，而是先用 `uv export` 从 `uv.lock` 导出锁定版本、再用 pip 从镜像源安装——uv 自身会固定按 lock 里记录的 pypi 地址下载，改不了源。
 
 常用运维命令：
 
