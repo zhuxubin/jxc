@@ -79,6 +79,58 @@
 
 5. 浏览器打开 http://localhost:5173 ，用默认账号登录。
 
+## 线上部署（Docker Compose）
+
+生产编排文件是 `docker-compose.prod.yml`：`mysql` + `backend`（uvicorn 镜像）+ `web`（nginx 托管前端静态文件并把 `/api` 反代到后端）。前端与接口同源，因此后端不需要 CORS 配置。
+
+前置：服务器安装 Docker 与 Compose 插件，放行 80 端口。
+
+1. 拉代码并准备环境变量（`.env` 不随仓库分发，必须在服务器上单独创建）：
+
+   ```bash
+   cp .env.example .env
+   python3 -c "import secrets;print(secrets.token_urlsafe(48))"   # 生成 JWT_SECRET
+   ```
+
+   至少修改：`JWT_SECRET`（占位值或短于 32 字节后端会拒绝启动）、`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`ARK_API_KEY`、`ARK_MODEL`（不填则 AI 助手不可用）。`MYSQL_HOST` 保持 `127.0.0.1` 即可，`backend` 容器内会被覆盖为 `mysql`。
+
+2. 构建并启动（首次会初始化空库 `jxc`）：
+
+   ```bash
+   docker compose -f docker-compose.prod.yml up -d --build
+   docker compose -f docker-compose.prod.yml ps      # 等 mysql healthy、backend healthy
+   ```
+
+3. 执行迁移并写入种子（菜单、admin 账号、默认仓库）：
+
+   ```bash
+   docker compose -f docker-compose.prod.yml run --rm backend .venv/bin/alembic upgrade head
+   docker compose -f docker-compose.prod.yml run --rm backend .venv/bin/python -m app.scripts.seed
+   ```
+
+4. 访问 `http://<服务器IP>`，用 `admin` / `.env` 中 `ADMIN_INITIAL_PASSWORD` 登录，并立即修改密码。
+
+常用运维命令：
+
+```bash
+# 更新代码后重新发布（有表结构变更时再跑一次 alembic upgrade head）
+git pull && docker compose -f docker-compose.prod.yml up -d --build
+
+# 查看日志
+docker compose -f docker-compose.prod.yml logs -f backend
+
+# 备份 / 恢复数据库
+docker compose -f docker-compose.prod.yml exec mysql sh -c 'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --databases "$MYSQL_DATABASE"' > backup.sql
+docker compose -f docker-compose.prod.yml exec -T mysql sh -c 'exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD"' < backup.sql
+```
+
+注意：
+
+- MySQL 端口没有映射到宿主机，只能在 compose 网络内访问；如确需外部连接，请自行加 `ports` 并绑定 `127.0.0.1`。
+- `docker/mysql/init` 里的 `01-test-db.sql` 会顺带创建空的 `jxc_test` 库（仅首次初始化生效），线上可忽略。
+- 想换端口用 `HTTP_PORT`（如 `HTTP_PORT=8080`）；换成域名 + HTTPS 时，在 nginx 前加一层 443 配置或用 Caddy/云负载均衡终止 TLS，并把 `docker/nginx/default.conf` 的 `listen 80` 保留为内网入口即可。
+- 聊天接口是 SSE 流式输出，`docker/nginx/default.conf` 里已设 `proxy_buffering off`，自建反代时不要漏掉。
+
 ## 默认账号
 
 - 用户名：`admin`
