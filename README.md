@@ -1,34 +1,100 @@
 # 进销存系统
 
+> 进销存 + AI Agent：覆盖采购、销售、库存、报表全流程，并支持用自然语言查数、建单、审核，写操作需人工确认。
+
 ## 项目简介
 
-进销存系统的基础骨架：登录认证 + 基于角色的权限控制（RBAC）。已包含用户、角色、菜单三个系统管理模块，后续业务模块（采购、销售、库存等）按下文「新增业务模块接入」挂载即可。
+面向宠物用品店的进销存系统（公司内部使用），由两部分组成：
+
+- **进销存业务**：登录与 RBAC 权限（细到按钮）、基础资料、采购、销售、库存盘点、进销存与销售报表。
+- **AI 智能助手（Agent）**：基于 LangGraph 的对话式代理，用自然语言查数，也能直接完成建单、审核、退货、盘点等业务操作；凡是写操作都会暂停并给出中文摘要，等人工确认后才执行，权限与登录账号的 RBAC 完全一致。
+
+核心约定：**单据驱动库存**——采购入库、采购退货、销售出库、销售退货、盘盈盘亏都在审核时于同一事务内更新库存并写入流水，不允许负库存；单据只有草稿 / 已审核两态，已审核单据的错误通过退货或盘点修正。
+
+功能清单、数据表与关系图见 [docs/系统功能与数据模型.md](docs/系统功能与数据模型.md)，设计意图与范围见 `docs/superpowers/specs/`。
+
+## 功能概览
+
+| 模块 | 主要内容 | 权限码前缀 |
+| --- | --- | --- |
+| 系统管理 | 用户、角色、菜单（目录 / 页面 / 按钮），分配角色与权限 | `system:*` |
+| 基础资料 | 商品分类、商品、规格 SKU（按箱采购 / 按个销售的单位换算）、供应商、客户、仓库 | `base:*` |
+| 采购管理 | 采购单（按采购单位录入、自动换算入库）、采购退货（累计可退校验） | `purchase:*` |
+| 销售管理 | POS 开单（搜索加购、折扣抹零、实收）、销售退货 | `sales:*` |
+| 库存管理 | 即时库存（低于下限预警）、库存流水、盘点（普通 / 期初，按差异调整库存） | `stock:*` |
+| 报表中心 | 进销存汇总（期末 = 期初 + 入库 − 出库）、销售统计（按日 / 按规格，含毛利估算） | `report:*` |
+| 智能助手 | 自然语言查数与业务操作，写操作逐个确认；支持整页与右下角悬浮框 | `chat:*` |
+
+## 智能助手（AI Agent）
+
+入口是 `/chat` 整页，以及右下角悬浮球（拥有 `chat:chat:list` 权限才显示）。会话按登录用户隔离，回复用 Markdown 渲染，逐字流式输出。
+
+**能做什么**
+
+- **自然语言查数**：库存与低库存预警、库存流水、进销存汇总、销售统计、单据与基础资料查询。
+- **业务操作**：创建采购 / 销售 / 退货单，审核单据，发起与完成盘点，维护商品、供应商、客户、仓库与角色权限。
+- **多轮上下文**：如「查一下猫粮库存」→「低于下限的都列出来」→「按缺货数量给 A 供应商下一单」，每步都可独立确认或取消。
+- **写操作必须人工确认**：Agent 先输出中文操作摘要（单据、金额、数量、影响），用户点确认才落库，点取消则本轮不产生任何数据。
+
+**实现方式**
+
+```
+用户消息 → agent（模型选工具）─┬─ 只读工具 → 结果回灌 → agent
+                              └─ 写工具 → action_gate（校验权限 + 生成摘要）
+                                            → interrupt() 等人工确认 → 调 service 落库 → agent 总结
+```
+
+- 图编排在 `backend/app/agent/graph.py`：`agent` → `action_gate` → `execute_action` → 回到 `agent`。同一轮的多个只读工具顺序执行；一批里只要含写工具就整批退回，由模型逐个提出、逐个人工确认。
+- 共 **65 个工具**（RBAC 4、基础资料 25、采购 13、销售 13、库存盘点 8、报表 2），用 `@tool_def(name, kind="read"|"write", required_perm=…)` 注册；`needs_actor=True` 的工具由服务端注入当前操作人（`created_by` / `audited_by` 不接受模型传参）。
+- 权限不旁路：每个工具声明的 `required_perm` 与接口同一套 RBAC；写操作只能调用现有采购 / 销售 / 退货 / 盘点 service，不直接改库存表或流水。
+- 多轮会话用**自实现的 MySQL checkpointer**（`chat_checkpoint*` 表）持久化，刷新页面、断点续聊都能接着走。
+- 前端通过 **SSE**（`POST /api/chat/sessions/{sid}/messages/stream`）接收 `progress` / `token` / `done` / `error` 事件，确认与拒绝走 `resume/stream`。
+- **Langfuse** 为每轮对话上报 trace（session = 会话 id，user = 登录用户），可查看调用链、耗时与 token 消耗。
+- 模型未配置时后端照常启动，仅 chat 接口返回 503；图与 LLM 都是懒构建，导入模块不会触发网络请求。
 
 ## 技术栈
 
-- 后端：Python 3.12、FastAPI、SQLAlchemy（async）、Alembic、MySQL 8（Docker）、uv
+**AI Agent**
+
+- 编排：LangGraph（StateGraph、`interrupt()` 人工确认、检查点恢复）
+- 工具层：LangChain `StructuredTool`，65 个业务工具按读写分类并绑定权限码
+- 会话持久化：自实现 MySQL checkpointer（`chat_checkpoint*` 表）
+- 模型：火山方舟 Ark（OpenAI 兼容接口，`ARK_API_KEY` / `ARK_BASE_URL` / `ARK_MODEL`）
+- 交互：SSE 流式输出、Markdown 渲染（react-markdown + remark-gfm）、操作确认卡片
+- 可观测：Langfuse 链路追踪（每轮一条 trace）
+
+**业务系统**
+
+- 后端：Python 3.12、FastAPI、SQLAlchemy 2.0（async）、Alembic、MySQL 8（Docker）、uv
 - 前端：Vite、React 18、TypeScript、antd 5、ProComponents、zustand、react-router 6
-- 测试：pytest、vitest
+- 测试：pytest（`jxc_test` 库）、vitest
+- 部署：Docker Compose，生产编排为 mysql + backend + nginx（托管前端静态文件并反代 `/api`，SSE 已关闭代理缓冲）
 
 ## 目录结构
 
 ```
 .
-├── docker-compose.yml     # MySQL（自动创建 jxc 与 jxc_test 两个库）
+├── docker-compose.yml     # 开发环境：MySQL（自动创建 jxc 与 jxc_test） + Langfuse
+├── docker-compose.prod.yml # 生产环境：mysql + backend + web(nginx)
 ├── .env.example           # 环境变量模板
 ├── backend/               # FastAPI 后端
-│   ├── app/api/           # 路由（使用 require_perm 声明权限）
+│   ├── app/api/           # 路由（参数解析 + require_perm 权限声明）
+│   ├── app/services/      # 业务逻辑与事务
+│   ├── app/models/        # ORM 模型
+│   ├── app/schemas/       # Pydantic 模型
+│   ├── app/agent/         # LangGraph 智能助手：graph / tools(65) / checkpointer / tracing
 │   ├── app/core/deps.py   # get_current_user / require_perm
-│   ├── app/scripts/seed.py            # 种子入口
-│   ├── app/scripts/demo_data.py       # 一键清库 + 生成演示数据
-│   ├── app/scripts/seeds/             # 各模块菜单/按钮种子
+│   ├── app/scripts/       # seed、演示数据、重置密码
 │   ├── alembic/           # 数据库迁移
 │   └── tests/
-└── frontend/              # Vite + React 前端
-    └── src/
-        ├── router/registry.tsx        # 页面组件注册表
-        ├── components/Auth.tsx        # 按钮级权限组件
-        └── hooks/usePermission.ts
+├── frontend/              # Vite + React 前端
+│   └── src/
+│       ├── pages/         # base / purchase / sales / stock / report / system / chat
+│       ├── router/registry.tsx        # 页面组件注册表
+│       ├── components/Auth.tsx        # 按钮级权限组件
+│       └── hooks/usePermission.ts
+├── docker/                # MySQL 初始化脚本与 nginx 配置
+└── docs/                  # 设计文档、功能与数据模型说明
 ```
 
 ## 快速开始
@@ -50,6 +116,8 @@
    p.write_text(re.sub(r"(?m)^JWT_SECRET=.*$", "JWT_SECRET=" + secrets.token_urlsafe(48), p.read_text()))
    PY
    ```
+
+   要用智能助手，再把 `.env` 里的 `ARK_API_KEY` / `ARK_MODEL` 填上；留空时后端照常启动，只有 chat 接口返回 503，其它功能不受影响。
 
 2. 启动 MySQL 与 Langfuse（首次启动会初始化 `jxc` 与 `jxc_test` 两个库，并为 Langfuse 自动创建组织、项目和登录账号；Langfuse 依赖的镜像较多，首次拉起需要等待一段时间）：
 
@@ -221,7 +289,7 @@ cd frontend && npx vitest run     # 等价于 npm test
 
 ## 新增业务模块接入
 
-以「采购单」为例，权限码为 `purchase:order:list`（页面）、`purchase:order:add`（新增）、`purchase:order:audit`（审核）。
+下面用「采购单」的现有代码结构作为示例（权限码为 `purchase:order:list`（页面）、`purchase:order:add`（新增）、`purchase:order:audit`（审核）），新增模块时按同样套路换成自己的模块名与路径即可。
 
 1. **声明种子**：新建 `backend/app/scripts/seeds/purchase.py`，并加入 `ALL_SEEDS`。
 
