@@ -11,8 +11,6 @@
 
 核心约定：**单据驱动库存**——采购入库、采购退货、销售出库、销售退货、盘盈盘亏都在审核时于同一事务内更新库存并写入流水，不允许负库存；单据只有草稿 / 已审核两态，已审核单据的错误通过退货或盘点修正。
 
-功能清单、数据表与关系图见 [docs/系统功能与数据模型.md](docs/系统功能与数据模型.md)，设计意图与范围见 `docs/superpowers/specs/`。
-
 ## 界面截图
 
 ![进销存系统界面与智能助手](assets/screenshot.png)
@@ -78,27 +76,28 @@
 
 ```
 .
-├── docker-compose.yml     # 开发环境：MySQL（自动创建 jxc 与 jxc_test） + Langfuse
+├── docker-compose.yml      # 开发环境：MySQL（自动创建 jxc 与 jxc_test） + Langfuse
 ├── docker-compose.prod.yml # 生产环境：mysql + backend + web(nginx)
-├── .env.example           # 环境变量模板
-├── backend/               # FastAPI 后端
-│   ├── app/api/           # 路由（参数解析 + require_perm 权限声明）
-│   ├── app/services/      # 业务逻辑与事务
-│   ├── app/models/        # ORM 模型
-│   ├── app/schemas/       # Pydantic 模型
-│   ├── app/agent/         # LangGraph 智能助手：graph / tools(65) / checkpointer / tracing
-│   ├── app/core/deps.py   # get_current_user / require_perm
-│   ├── app/scripts/       # seed、演示数据、重置密码
-│   ├── alembic/           # 数据库迁移
+├── .env.example            # 环境变量模板
+├── assets/                 # README 截图等静态资源
+├── backend/                # FastAPI 后端
+│   ├── app/api/            # 路由（参数解析 + require_perm 权限声明）
+│   ├── app/services/       # 业务逻辑与事务
+│   ├── app/models/         # ORM 模型
+│   ├── app/schemas/        # Pydantic 模型
+│   ├── app/agent/          # LangGraph 智能助手：graph / tools(65) / checkpointer / tracing
+│   ├── app/core/deps.py    # get_current_user / require_perm
+│   ├── app/scripts/        # seed、演示数据、重置密码
+│   ├── alembic/            # 数据库迁移
 │   └── tests/
-├── frontend/              # Vite + React 前端
+├── frontend/               # Vite + React 前端
 │   └── src/
-│       ├── pages/         # base / purchase / sales / stock / report / system / chat
+│       ├── pages/          # base / purchase / sales / stock / report / system / chat
 │       ├── router/registry.tsx        # 页面组件注册表
 │       ├── components/Auth.tsx        # 按钮级权限组件
 │       └── hooks/usePermission.ts
-├── docker/                # MySQL 初始化脚本与 nginx 配置
-└── docs/                  # 设计文档、功能与数据模型说明
+├── docker/                 # MySQL 初始化脚本与 nginx 配置
+└── scripts/                # 运维脚本（每日演示数据重建等）
 ```
 
 ## 快速开始
