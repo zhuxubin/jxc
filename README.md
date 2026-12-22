@@ -153,7 +153,7 @@
 
 生产编排文件是 `docker-compose.prod.yml`：`mysql` + `backend`（uvicorn 镜像）+ `web`（nginx 托管前端静态文件并把 `/api` 反代到后端）。前端与接口同源，因此后端不需要 CORS 配置。
 
-前置：服务器安装 Docker 与 Compose 插件，放行 80 端口。
+前置：服务器安装 Docker 与 Compose 插件，以及用于终止 HTTPS 的宿主机 Nginx（放行 80/443 端口）。`web` 容器只绑定 `127.0.0.1:8081`，由宿主机 Nginx 反代并处理证书。
 
 1. 拉代码并准备环境变量（`.env` 不随仓库分发，必须在服务器上单独创建）：
 
@@ -178,7 +178,19 @@
    docker compose -f docker-compose.prod.yml run --rm backend python -m app.scripts.seed
    ```
 
-4. 访问 `http://<服务器IP>`，用 `admin` / `.env` 中 `ADMIN_INITIAL_PASSWORD` 登录，并立即修改密码。
+4. 访问 `https://<你的域名>/`（需先完成下一节的宿主机 Nginx 反代配置），用 `admin` / `.env` 中 `ADMIN_INITIAL_PASSWORD` 登录，并立即修改密码。
+
+### 域名与 HTTPS（宿主机 Nginx 反代）
+
+`web` 容器映射到宿主机 `127.0.0.1:8081`，TLS 由宿主机 Nginx 终止。仓库提供了反代示例 [docker/nginx/host-nginx.conf.example](docker/nginx/host-nginx.conf.example)：
+
+```bash
+cp docker/nginx/host-nginx.conf.example /etc/nginx/conf.d/<你的域名>.conf
+# 把配置里的 example.com 和 ssl_certificate / ssl_certificate_key 改成实际域名与证书路径
+nginx -t && systemctl reload nginx
+```
+
+反向代理里同样关闭了 `proxy_buffering`，保证聊天接口 SSE 流式输出正常。
 
 ### 国内服务器构建加速
 
@@ -219,7 +231,7 @@ docker compose -f docker-compose.prod.yml exec -T mysql sh -c 'exec mysql -uroot
 
 - MySQL 端口没有映射到宿主机，只能在 compose 网络内访问；如确需外部连接，请自行加 `ports` 并绑定 `127.0.0.1`。
 - `docker/mysql/init` 里的 `01-test-db.sql` 会顺带创建空的 `jxc_test` 库（仅首次初始化生效），线上可忽略。
-- 想换端口用 `HTTP_PORT`（如 `HTTP_PORT=8080`）；换成域名 + HTTPS 时，在 nginx 前加一层 443 配置或用 Caddy/云负载均衡终止 TLS，并把 `docker/nginx/default.conf` 的 `listen 80` 保留为内网入口即可。
+- 对外端口默认绑定 `127.0.0.1:8081`（`HTTP_PORT` 可改）；需要直接通过 `IP:端口` 访问时，把 `docker-compose.prod.yml` 里的 `127.0.0.1:${HTTP_PORT:-8081}:80` 改成 `${HTTP_PORT:-8081}:80`。
 - 聊天接口是 SSE 流式输出，`docker/nginx/default.conf` 里已设 `proxy_buffering off`，自建反代时不要漏掉。
 
 ## 默认账号
